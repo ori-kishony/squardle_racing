@@ -3,7 +3,7 @@
 // The official site has no public API, but it publishes its puzzle data in
 // `/api/today-puzzle-config.js` (referenced from `/?level=xp`). Word lists
 // are obfuscated with a char-substitution + base64; the substitution alphabet
-// and rotation are extracted live from the bundled closure-*.js so this
+// and rotation are extracted live from the bundled game/closure script so this
 // keeps working across redeploys. The daily calendar uses the official
 // 03:00 Pacific rollover; cached config dates cannot freeze today's rooms.
 import { puzzleMode, minimumWordLength } from "./modes.js";
@@ -57,17 +57,18 @@ async function get(url) {
 }
 
 async function extractDecoderClosures(html) {
-  const m = html.match(/<script[^>]+src="([^"]*closure-[^"]*\.js)"/);
-  if (!m) throw new Error("closure bundle not found in HTML");
+  const m = html.match(/<script[^>]+src=["']([^"']*(?:closure-|game[.-])[^"']*\.js(?:\?[^"']*)?)["']/);
+  if (!m) throw new Error("game decoder bundle not found in HTML");
   const js = await get(new URL(m[1], "https://squaredle.app/").toString());
   return decoderFromBundle(js);
 }
 
 export function decoderFromBundle(js) {
-  // Capture identifiers: Closure renamed the index variable from p to n.
-  const fn = js.match(/(\w+)=function\((\w+)\)\{var (\w+)=(\w+)\.indexOf\(\2\);return-1==\3\?\2:\4\[\(\3-(\d+)\+\4\.length\)%\4\.length\]\}/);
+  // Closure emits both assignments and nested named function declarations.
+  // Match the decoder body so either wrapper and renamed identifiers work.
+  const fn = js.match(/function(?:\s+\w+)?\((\w+)\)\{var (\w+)=(\w+)\.indexOf\(\1\);return-1==\2\?\1:\3\[\(\2-(\d+)\+\3\.length\)%\3\.length\]\}/);
   if (!fn) throw new Error("decoder function not found in bundle");
-  const rot = Number(fn[5]);
+  const rot = Number(fn[4]);
   const alphas = [...js.matchAll(/"([A-Za-z0-9]{60,70})"/g)].map((x) => x[1]);
   // The alphabet is the 62-char base64-ish custom set; pick the one that decodes.
   return { js, rot, alphas };

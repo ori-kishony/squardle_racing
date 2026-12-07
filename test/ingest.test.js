@@ -7,10 +7,12 @@ const { puzzleDateAt } = await import('../src/calendar.js');
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-test('puzzle decoder survives renamed Closure variables', () => {
+test('puzzle decoder survives renamed Closure variables and named functions', () => {
   for (const index of ['p', 'n', 'renamedIndex']) {
     const bundle = `f=function(r){var ${index}=e.indexOf(r);return-1==${index}?r:e[(${index}-12+e.length)%e.length]}`;
     assert.equal(decoderFromBundle(bundle).rot,12);
+    const named = `function decode(r){var ${index}=e.indexOf(r);return-1==${index}?r:e[(${index}-12+e.length)%e.length]}`;
+    assert.equal(decoderFromBundle(named).rot,12);
   }
   assert.throws(() => decoderFromBundle('unexpected bundle'), /decoder function/);
 });
@@ -21,6 +23,7 @@ test('fresh published date takes precedence, stale fetch cannot freeze the calen
   const originalFetch = globalThis.fetch;
   const calendarDate = puzzleDateAt();
   let publishedDate = new Date(Date.parse(`${calendarDate}T00:00:00Z`) + 86400000).toISOString().slice(0, 10);
+  let modernBundle = true;
   const alpha = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
   const encode = words => [...Buffer.from(words).toString('base64')].map(c => {
     const i = alpha.indexOf(c);
@@ -33,10 +36,11 @@ test('fresh published date takes precedence, stale fetch cannot freeze the calen
       body = `const gPuzzleConfig = ${JSON.stringify({puzzles: {[`${date}-xp`]: {
         board: ['tet', 'ahr', 'lug'], wordScores: encode('the,hug,rug,lug,hurt'), optionalWordScores: '',
       }}})};\nconst gTodayDateStr = '${date}';`;
-    } else if (url.includes('closure-')) {
-      body = `var e="${alpha}";f=function(r){var n=e.indexOf(r);return-1==n?r:e[(n-12+e.length)%e.length]}`;
+    } else if (url.includes('game.') || url.includes('closure-')) {
+      body = `var e="${alpha}";${modernBundle ? 'function decode' : 'f=function'}(r){var n=e.indexOf(r);return-1==n?r:e[(n-12+e.length)%e.length]}`;
     } else {
-      body = '<script src="/api/today-puzzle-config.js"></script><script src="closure-test.js"></script>';
+      const bundle = modernBundle ? 'https://cdn.squaredle.com/assets/web/js/game.d1994dec.js' : 'closure-test.js';
+      body = `<script src="/api/today-puzzle-config.js"></script><script src="${bundle}"></script>`;
     }
     return new Response(body);
   };
@@ -45,6 +49,7 @@ test('fresh published date takes precedence, stale fetch cannot freeze the calen
     assert.equal(currentPuzzleDate(), publishedDate);
     assert.equal(currentPuzzleDate("regular"), calendarDate);
     assert.equal(getPuzzle(currentPuzzleDate()).source, 'auto-fetch');
+    modernBundle = false;
     publishedDate = '2020-01-01';
     await refreshOfficialPuzzles();
     assert.equal(currentPuzzleDate(), calendarDate);
