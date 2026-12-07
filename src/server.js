@@ -346,6 +346,50 @@ app.get("/api/races/:id", (req, res) => {
   res.json(v);
 });
 
+// Watching reveals another player's words, so require a completed participant
+// and their private profile token, even though ordinary rank updates are public.
+function spectatorAllowed(raceId, playerId, token, targetId) {
+  if (typeof playerId !== 'string' || typeof targetId !== 'string' || typeof token !== 'string') return false;
+  const viewer = db.prepare(`SELECT rp.finished_at, rp.gave_up, p.token FROM race_players rp
+    JOIN players p ON p.id = rp.player_id WHERE rp.race_id = ? AND rp.player_id = ?`).get(raceId, playerId);
+  return !!(viewer && token && viewer.token === token && (viewer.finished_at || viewer.gave_up) &&
+    targetId !== playerId && db.prepare('SELECT 1 FROM race_players WHERE race_id = ? AND player_id = ?').get(raceId, targetId));
+}
+
+app.get('/api/races/:id/spectate', (req, res) => {
+  const { playerId, targetId, after } = req.query;
+  if (!spectatorAllowed(req.params.id, playerId, req.get('Authorization')?.replace(/^Bearer /, ''), targetId))
+    return res.status(403).json({ error: 'Finish or give up before watching another player in this race.' });
+  const view = raceView(req.params.id, targetId);
+  const cursor = Number(after);
+  const rows = after === undefined
+    ? db.prepare('SELECT * FROM guess_events WHERE race_id = ? AND player_id = ? ORDER BY id DESC LIMIT 1').all(req.params.id, targetId)
+    : db.prepare('SELECT * FROM guess_events WHERE race_id = ? AND player_id = ? AND id > ? ORDER BY id LIMIT 100').all(req.params.id, targetId, Number.isSafeInteger(cursor) && cursor >= 0 ? cursor : 0);
+  res.json({ view, attempts: rows.map(row => ({ id: row.id, word: row.word, path: JSON.parse(row.path), result: JSON.parse(row.result) })) });
+});
+
+function recordGuess(race, playerId, word, submittedPath, result) {
+  const grid = getPuzzle(race.puzzle_date, race.mode).grid;
+  const normalized = String(word || '').trim().toUpperCase();
+  const size = Math.sqrt(grid.length);
+  // Preserve the actual swipe, including alternate paths and rejected words.
+  const validPath = Array.isArray(submittedPath) && submittedPath.length > 0 && submittedPath.length <= grid.length &&
+    new Set(submittedPath).size === submittedPath.length && submittedPath.every((cell, i) =>
+      Number.isInteger(cell) && cell >= 0 && cell < grid.length && grid[cell] && (!i ||
+        Math.max(Math.abs(Math.floor(cell / size) - Math.floor(submittedPath[i - 1] / size)),
+          Math.abs(cell % size - submittedPath[i - 1] % size)) === 1)) &&
+    submittedPath.map(i => grid[i]).join('').toUpperCase() === normalized;
+  const path = validPath ? submittedPath : result.path || [];
+  db.prepare('INSERT INTO guess_events(race_id, player_id, word, path, result) VALUES (?, ?, ?, ?, ?)')
+    .run(race.id, playerId, normalized, JSON.stringify(path), JSON.stringify(result));
+  for (const ws of socketsByRace.get(race.id) || []) {
+    const sub = ws.spectator;
+    if (sub?.targetId === playerId && spectatorAllowed(race.id, sub.playerId, sub.token, sub.targetId)) {
+      try { ws.send(JSON.stringify({ type: 'spectate-update' })); } catch { /* polling catches up */ }
+    }
+  }
+}
+
 app.post("/api/races/:id/ready", (req, res) => {
   let race = getRace(req.params.id);
   if (!race) return res.status(404).json({ error: "race not found" });
@@ -413,7 +457,9 @@ app.post("/api/races/:id/words", (req, res) => {
     const reqSet2 = new Set(puzzle.required.map((w) => w.toUpperCase()));
     const mine2 = db.prepare("SELECT word FROM finds WHERE race_id = ? AND player_id = ?").all(race.id, playerId).map((r) => r.word);
     const done2 = mine2.filter((w) => reqSet2.has(w)).length;
-    return res.json({ ok: false, reason: v.reason, accuracy: accuracyFor(done2, rp2?.inv || 0) });
+    const result = { ok: false, reason: v.reason, accuracy: accuracyFor(done2, rp2?.inv || 0) };
+    recordGuess(race, playerId, word, req.body.path, result);
+    return res.json(result);
   }
   const t = now();
   const firstInRoom = !db.prepare("SELECT 1 FROM finds WHERE race_id = ? AND word = ? LIMIT 1")
@@ -436,7 +482,9 @@ app.post("/api/races/:id/words", (req, res) => {
   tickAndBroadcast(race.id);
   const invRow = db.prepare("SELECT invalid_guesses AS inv FROM race_players WHERE race_id = ? AND player_id = ?").get(race.id, playerId);
   const bonusN = db.prepare("SELECT COUNT(*) AS n FROM finds WHERE race_id = ? AND player_id = ? AND is_bonus = 1").get(race.id, playerId).n;
-  res.json({ ok: true, word: v.word, isBonus: v.isBonus, firstInRoom, path: v.path, finished, requiredFound: doneCount, requiredTotal: reqSet.size, bonusFound: bonusN, accuracy: accuracyFor(doneCount, invRow?.inv || 0) });
+  const result = { ok: true, word: v.word, isBonus: v.isBonus, firstInRoom, path: v.path, finished, requiredFound: doneCount, requiredTotal: reqSet.size, bonusFound: bonusN, accuracy: accuracyFor(doneCount, invRow?.inv || 0) };
+  recordGuess(race, playerId, word, req.body.path, result);
+  res.json(result);
 });
 
 app.post("/api/races/:id/giveup", (req, res) => {
@@ -682,6 +730,13 @@ wss.on("connection", (ws, req) => {
   socketsByRace.get(raceId).add(ws);
   try { ws.send(snapshot(raceId)); } catch { /* ignore */ }
   tickAndBroadcast(raceId);
+  ws.on('message', raw => {
+    try {
+      const sub = JSON.parse(raw);
+      if (sub.type !== 'spectate') return;
+      ws.spectator = spectatorAllowed(raceId, sub.playerId, sub.token, sub.targetId) ? sub : null;
+    } catch { /* ignore malformed subscriptions */ }
+  });
   ws.on("close", () => socketsByRace.get(raceId)?.delete(ws));
 });
 

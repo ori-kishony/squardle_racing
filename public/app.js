@@ -12,7 +12,7 @@ function saveRoomUser(roomCode) {
   const users = savedRooms();
   const previous = users[roomCode] || {};
   const raceIds = { express: previous.raceId || "", ...previous.raceIds, [S.mode]: S.raceId };
-  users[roomCode] = { nickname: S.nickname, playerId: S.playerId, raceIds };
+  users[roomCode] = { nickname: S.nickname, playerId: S.playerId, token: S.token, raceIds };
   store.set(roomUsersKey, JSON.stringify(users));
 }
 
@@ -23,6 +23,9 @@ const S = {
   roomCode: store.get("roomCode") || "KINGS",
   nickname: store.get("nickname") || "",
   playerId: store.get("playerId") || "",
+  token: "",
+  spectating: "",
+  spectatorCursor: null,
   raceId: "",
   date: "",
   gender: "",
@@ -99,6 +102,8 @@ async function refreshKing() {
 // ---------- join / lobby ----------
 function useJoinedRace(j) {
   if (S.raceId !== j.raceId) {
+    closeGiveUpDialog();
+    stopWatching();
     S.reviewing = false; S.resultsUnlocked = false;
     S.incorrectWordStreak = 0; S.lastMissTaunt = -1;
     S.lastLeaderId = null;
@@ -109,7 +114,7 @@ function useJoinedRace(j) {
     stopCountdown();
   }
   S.gender = j.gender || ""; $("gender").value = S.gender;
-  S.playerId = j.playerId; S.raceId = j.raceId; S.date = j.date;
+  S.playerId = j.playerId; S.token = j.token; S.raceId = j.raceId; S.date = j.date;
   store.set('playerId', S.playerId);
   if (S.mode === 'express') store.set('raceId', S.raceId);
   saveRoomUser(S.roomCode);
@@ -149,6 +154,8 @@ $("changeRoomBtn").onclick = () => {
   $("nickname").value = savedRooms()[S.roomCode]?.nickname || S.nickname;
   $("gender").value = S.gender;
   S.context++;
+  closeGiveUpDialog();
+  stopWatching();
   S.editingRoom = true;
   stopCountdown();
   show("joinView");
@@ -213,6 +220,27 @@ async function syncRace() {
   if (context !== S.context || v.race.id !== S.raceId || S.editingRoom) return null;
   S.serverSkew = v.race.serverNow - Date.now();
   render(v);
+  if (S.spectating) {
+    const targetId = S.spectating;
+    const watchVersion = spectatorVersion;
+    try {
+      const after = S.spectatorCursor === null ? '' : `&after=${S.spectatorCursor}`;
+      const watched = await api(`/api/races/${S.raceId}/spectate?playerId=${encodeURIComponent(S.playerId)}&targetId=${encodeURIComponent(targetId)}${after}`, {
+        headers: { Authorization: `Bearer ${S.token}` },
+      });
+      if (context !== S.context || watchVersion !== spectatorVersion || S.editingRoom) return v;
+      paintPuzzle(watched.view);
+      S.spectatorCursor ??= 0;
+      for (const attempt of watched.attempts) {
+        if (attempt.id <= S.spectatorCursor) continue;
+        S.spectatorCursor = attempt.id;
+        spectatorQueue.push(attempt);
+      }
+      playSpectatorQueue();
+    } catch (err) {
+      if (context === S.context && watchVersion === spectatorVersion) $('watchStatus').textContent = `${err.message} Retrying…`;
+    }
+  }
   return v;
 }
 
@@ -221,6 +249,7 @@ function render(v) {
   if (S.editingRoom) return;
   S.date = v.race.date;
   const profile = v.players.find(p => p.playerId === S.playerId);
+  paintWatchChoices(v);
   if (profile) { S.gender = profile.gender || ''; $('gender').value = S.gender; }
   $("lobbyDate").textContent = `· ${v.race.date} · room ${v.race.roomCode}`;
   if (v.race.status === "lobby" || v.race.status === "countdown") {
@@ -239,39 +268,118 @@ function render(v) {
   if (v.race.status === "live" || v.race.status === "done") {
     const resultsUnlocked = v.myFinished || v.race.status === "done";
     S.resultsUnlocked = !!resultsUnlocked;
+    if (resultsUnlocked) closeGiveUpDialog();
+    if (S.spectating && !resultsUnlocked) stopWatching();
+    $('watchingControls').classList.toggle('hidden', !S.spectating);
     if (!resultsUnlocked) S.reviewing = false;
     $('giveUpBtn').classList.toggle('hidden', !!resultsUnlocked);
-    $('backToResultsBtn').classList.toggle('hidden', !S.reviewing);
-    $('liveRank').classList.toggle('hidden', S.reviewing);
+    $('backToResultsBtn').classList.toggle('hidden', !S.reviewing && !S.spectating);
+    $('liveRank').classList.toggle('hidden', S.reviewing || !!S.spectating);
+    if (S.spectating) {
+      show('raceView');
+      const target = v.players.find(p => p.playerId === S.spectating);
+      $('watchStatus').textContent = target?.finished ? `${target.nickname} finished! Choose another player or return to results.`
+        : target?.gaveUp ? `${target.nickname} gave up. Choose another player or return to results.`
+        : v.race.status === 'done' ? 'This race has ended. Return to results.' : 'Watching submitted guesses · the board is read-only.';
+      resizeBoard();
+      return;
+    }
     if (!resultsUnlocked || S.reviewing) {
       if ($("raceView").classList.contains("hidden")) { S.wordTab = S.wordTab || "today"; }
       show("raceView");
     }
-    if (v.grid) buildBoard(v.grid);
-    $("reqTotal").textContent = v.requiredCount;
-    S.requiredTotal = v.requiredCount;
-    S.requiredFound = v.requiredFound ?? v.myWords.length;
-    S.myWords = new Set(v.myWords);
-    S.myWordsOrdered = v.myWordsOrdered || v.myWords.map((w) => ({ word: w }));
-    if (!S.lastFoundWord && S.myWordsOrdered.length) {
-      S.lastFoundWord = S.myWordsOrdered[S.myWordsOrdered.length - 1].word;
-      paintPath();
-    }
-    S.myBonus = new Set(v.myBonus || []);
-    S.lengthBreakdown = v.lengthBreakdown || null;
-    S.bonusCount = v.bonusCount || 0;
-    S.myAccuracy = v.myAccuracy ?? 1;
-    S.invalidGuesses = v.invalidGuesses || 0;
-    // "stale" = server predates the hints fields (needs `npm start` restart).
-    S.hints = v.hints === undefined ? "stale" : v.hints;
-    S.faded = v.faded || null;
-    paintHints();
-    paintWordList();
-    paintProgress();
+    paintPuzzle(v);
     if (resultsUnlocked && !S.reviewing) loadResults();
   }
   if (v.grid) $("board").classList.remove("blurred");
 }
+
+function paintPuzzle(v) {
+  if (v.grid) buildBoard(v.grid);
+  $("reqTotal").textContent = v.requiredCount;
+  S.requiredTotal = v.requiredCount;
+  S.requiredFound = v.requiredFound ?? v.myWords.length;
+  S.myWords = new Set(v.myWords);
+  S.myWordsOrdered = v.myWordsOrdered || v.myWords.map((w) => ({ word: w }));
+  if (!S.lastFoundWord && S.myWordsOrdered.length) {
+    S.lastFoundWord = S.myWordsOrdered[S.myWordsOrdered.length - 1].word;
+    paintPath();
+  }
+  S.myBonus = new Set(v.myBonus || []);
+  S.lengthBreakdown = v.lengthBreakdown || null;
+  S.bonusCount = v.bonusCount || 0;
+  S.myAccuracy = v.myAccuracy ?? 1;
+  S.invalidGuesses = v.invalidGuesses || 0;
+  // "stale" = server predates the hints fields (needs `npm start` restart).
+  S.hints = v.hints === undefined ? "stale" : v.hints;
+  S.faded = v.faded || null;
+  paintHints();
+  paintWordList();
+  paintProgress();
+}
+
+let spectatorVersion = 0;
+let spectatorQueue = [];
+let spectatorTimer = null;
+function stopWatching() {
+  S.spectating = '';
+  S.spectatorCursor = null;
+  spectatorVersion++;
+  spectatorQueue = [];
+  clearTimeout(spectatorTimer); spectatorTimer = null;
+  clearTimeout(toastTimer);
+  S.path = []; S.lastPath = []; S.previewWord = ''; S.lastFoundWord = '';
+  $('msg').classList.add('hidden');
+  $('watchingControls').classList.add('hidden');
+  S.ws?.readyState === WebSocket.OPEN && S.ws.send(JSON.stringify({ type: 'spectate' }));
+}
+function paintWatchChoices(v) {
+  const available = v.race.status === 'live' && v.myFinished;
+  const active = v.players.filter(p => p.playerId !== S.playerId && !p.finished && !p.gaveUp);
+  $('watchPlayers').classList.toggle('hidden', !available || !active.length);
+  for (const id of ['watchPlayer', 'watchTarget']) {
+    const select = $(id);
+    const options = active.slice();
+    const current = v.players.find(p => p.playerId === S.spectating);
+    if (id === 'watchTarget' && current && !options.includes(current)) options.unshift(current);
+    const html = options.map(p => `<option value="${escapeHtml(p.playerId)}">${escapeHtml(p.nickname)}${p.finished ? ' — finished' : p.gaveUp ? ' — gave up' : ''}</option>`).join('');
+    if (select.dataset.options !== html) {
+      const selected = select.value;
+      select.innerHTML = html;
+      select.dataset.options = html;
+      if (options.some(p => p.playerId === selected)) select.value = selected;
+    }
+    if (id === 'watchTarget') select.value = S.spectating;
+  }
+}
+function subscribeToPlayer() {
+  if (S.ws?.readyState === WebSocket.OPEN && S.spectating)
+    S.ws.send(JSON.stringify({ type: 'spectate', playerId: S.playerId, token: S.token, targetId: S.spectating }));
+}
+async function startWatching(targetId) {
+  if (!targetId || !S.resultsUnlocked) return;
+  stopWatching();
+  S.spectating = targetId;
+  S.reviewing = false;
+  S.wordTab = 'today';
+  S.incorrectWordStreak = 0;
+  S.myWords = new Set(); S.myBonus = new Set(); S.myWordsOrdered = [];
+  S.path = []; paintPath();
+  subscribeToPlayer();
+  await sync();
+  if (S.spectating === targetId) resizeBoard();
+}
+function playSpectatorQueue() {
+  if (spectatorTimer || !spectatorQueue.length || !S.spectating) return;
+  const attempt = spectatorQueue.shift();
+  S.path = attempt.path;
+  S.previewWord = attempt.word;
+  paintPath();
+  showGuessFeedback(attempt.result, attempt.path);
+  spectatorTimer = setTimeout(() => { spectatorTimer = null; playSpectatorQueue(); }, 900);
+}
+$('watchBtn').onclick = () => startWatching($('watchPlayer').value);
+$('watchTarget').onchange = () => startWatching($('watchTarget').value);
 
 function escapeHtml(s) {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -468,10 +576,13 @@ function endDrag(e) {
   S.previewWord = w;
   S.path = [];
   paintPath();
-  if (w.length >= (S.mode === "regular" ? 4 : 3)) submitWord(w, S.lastPath);
+  if (w.length) submitWord(w, S.lastPath);
 }
 document.addEventListener("pointerup", endDrag);
-document.addEventListener("pointercancel", () => { dragging = false; dragPointerId = null; S.path = []; paintPath(); });
+document.addEventListener("pointercancel", () => {
+  if (!dragging) return;
+  dragging = false; dragPointerId = null; S.path = []; paintPath();
+});
 
 let toastTimer = null;
 function toast(text, success = false, duration = 1800) {
@@ -525,34 +636,39 @@ async function submitWord(w, path) {
   try {
     const r = await api(`/api/races/${S.raceId}/words`, {
       method: "POST",
-      body: JSON.stringify({ playerId: S.playerId, word: w }),
+      body: JSON.stringify({ playerId: S.playerId, word: w, path }),
     });
     if (context !== S.context) return;
-    if (!r.ok) {
-      if (r.reason === "not-in-list") {
-        S.incorrectWordStreak++;
-        if (S.incorrectWordStreak % 5 === 0) {
-          toast(nextMissTaunt(), false, 3200);
-          return;
-        }
-      } else if (r.reason === "already") {
-        S.incorrectWordStreak = 0;
-      }
-      toast(r.reason === "already" ? "Already found" : r.reason === "not-in-list" ? "Not in word list" : r.reason === "no-path" ? "No path on grid" : r.reason);
-      return;
-    }
-    S.incorrectWordStreak = 0;
-    popCells(path);
-    S.lastFoundWord = r.word;
-    paintPath();
-    const points = wordPoints(r.word);
-    let message = r.isBonus ? "Bonus word found!" : `+${points} point${points === 1 ? "" : "s"}`;
-    if (r.firstInRoom) message += " · 🎉 First!";
-    if (r.finished) message += " · 🏁 100% — waiting for the group…";
-    toast(message, true, r.firstInRoom || r.finished ? 3200 : 1800);
+    showGuessFeedback(r, path);
+    if (!r.ok) return;
     await sync();
     if (context === S.context && r.finished) loadResults();
   } catch (e) { if (context === S.context) toast(e.message); }
+}
+
+function showGuessFeedback(r, path) {
+  if (!r.ok) {
+    if (r.reason === "not-in-list") {
+      S.incorrectWordStreak++;
+      if (S.incorrectWordStreak % 5 === 0) {
+        toast(nextMissTaunt(), false, 3200);
+        return;
+      }
+    } else if (r.reason === "already") {
+      S.incorrectWordStreak = 0;
+    }
+    toast(r.reason === "already" ? "Already found" : r.reason === "not-in-list" ? "Not in word list" : r.reason === "too-short" ? "Too short" : r.reason === "no-path" ? "No path on grid" : r.reason);
+    return;
+  }
+  S.incorrectWordStreak = 0;
+  popCells(path);
+  S.lastFoundWord = r.word;
+  paintPath();
+  const points = wordPoints(r.word);
+  let message = r.isBonus ? "Bonus word found!" : `+${points} point${points === 1 ? "" : "s"}`;
+  if (r.firstInRoom) message += " · 🎉 First!";
+  if (r.finished) message += " · 🏁 100% — waiting for the group…";
+  toast(message, true, r.firstInRoom || r.finished ? 3200 : 1800);
 }
 
 function paintProgress() {
@@ -750,10 +866,45 @@ async function loadYesterday() {
   } catch (e) { if (context === S.context) pane.innerHTML = `<p class="hint">Yesterday locked until that race ends.</p>`; }
 }
 
-$("giveUpBtn").onclick = async () => {
-  if (!confirm("Give up? You'll be ranked last.")) return;
-  await api(`/api/races/${S.raceId}/giveup`, { method: "POST", body: JSON.stringify({ playerId: S.playerId }) });
-  await sync();
+let giveUpRequest = null;
+function closeGiveUpDialog() {
+  if ($('giveUpDialog').open) $('giveUpDialog').close();
+}
+$('giveUpBtn').onclick = () => {
+  if (S.resultsUnlocked || giveUpRequest) return;
+  $('giveUpError').classList.add('hidden');
+  $('giveUpConfirm').disabled = false;
+  $('giveUpConfirm').textContent = 'Give up';
+  if (!$('giveUpDialog').open) $('giveUpDialog').showModal();
+};
+$('giveUpCancel').onclick = closeGiveUpDialog;
+$('giveUpDialog').addEventListener('cancel', event => { if (giveUpRequest) event.preventDefault(); });
+$('giveUpConfirm').onclick = async () => {
+  if (giveUpRequest) return;
+  const request = { context: S.context, raceId: S.raceId, playerId: S.playerId };
+  giveUpRequest = request;
+  $('giveUpCancel').disabled = true;
+  $('giveUpConfirm').disabled = true;
+  $('giveUpConfirm').textContent = 'Ending attempt…';
+  $('giveUpError').classList.add('hidden');
+  try {
+    const view = await api(`/api/races/${request.raceId}/giveup`, {
+      method: 'POST', body: JSON.stringify({ playerId: request.playerId }),
+    });
+    if (request.context !== S.context || request.raceId !== S.raceId) return;
+    closeGiveUpDialog();
+    render(view);
+    await sync();
+  } catch (err) {
+    if (request.context !== S.context || request.raceId !== S.raceId) return;
+    $('giveUpError').textContent = `Could not end your attempt: ${err.message}. Please try again.`;
+    $('giveUpError').classList.remove('hidden');
+  } finally {
+    if (giveUpRequest === request) giveUpRequest = null;
+    $('giveUpCancel').disabled = false;
+    $('giveUpConfirm').disabled = false;
+    $('giveUpConfirm').textContent = 'Give up';
+  }
 };
 
 // ---------- live rank (first two letters) + results ----------
@@ -802,6 +953,7 @@ $('reviewPuzzleBtn').onclick = async () => {
   resizeBoard();
 };
 $('backToResultsBtn').onclick = () => {
+  stopWatching();
   S.reviewing = false;
   loadResults();
 };
@@ -811,7 +963,7 @@ async function loadResults(force) {
   try {
     const raceId = S.raceId;
     const r = await api(`/api/races/${raceId}/results?playerId=${encodeURIComponent(S.playerId)}`);
-    if (context !== S.context || raceId !== S.raceId || S.editingRoom || S.loadingToday || S.reviewing) return;
+    if (context !== S.context || raceId !== S.raceId || S.editingRoom || S.loadingToday || S.reviewing || S.spectating) return;
     show("resultsView");
     $("timeUpNote").classList.toggle("hidden", !r.expired);
     $("todayRaceBtn").classList.toggle("hidden", !r.expired);
@@ -855,6 +1007,7 @@ function ordinal(n) {
 
 // ---------- realtime: WS + polling fallback ----------
 function disconnect() {
+  closeGiveUpDialog();
   const ws = S.ws;
   S.ws = null;
   try { ws?.close(); } catch {}
@@ -868,12 +1021,13 @@ function connect() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const ws = new WebSocket(`${proto}://${location.host}/ws?raceId=${encodeURIComponent(S.raceId)}`);
   S.ws = ws;
-  ws.onopen = () => { if (S.ws !== ws) return; $("connDot").classList.add("on"); $("connText").textContent = "live"; };
+  ws.onopen = () => { if (S.ws !== ws) return; $("connDot").classList.add("on"); $("connText").textContent = "live"; subscribeToPlayer(); };
   ws.onclose = () => { if (S.ws !== ws) return; $("connDot").classList.remove("on"); $("connText").textContent = "reconnecting…"; };
   ws.onmessage = (ev) => {
     if (S.ws !== ws || context !== S.context || raceId !== S.raceId || S.loadingToday || S.editingRoom) return;
     try {
       const m = JSON.parse(ev.data);
+      if (m.type === 'spectate-update') { sync().catch(() => {}); return; }
       S.serverSkew = m.serverNow - Date.now();
       if (m.status === "countdown") startCountdown(m.startsAt);
       else stopCountdown();
@@ -882,10 +1036,11 @@ function connect() {
     } catch {}
   };
   clearInterval(S.timer);
+  let pollTicks = 0;
   S.timer = setInterval(() => {
     // Full refresh fallback (covers dropped sockets and lobby changes).
-    sync().catch(() => {});
-  }, 4000);
+    if (S.spectating || ++pollTicks % 4 === 0) sync().catch(() => {});
+  }, 1000);
 }
 
 // ---------- admin ----------
@@ -941,6 +1096,7 @@ async function switchMode(mode) {
   if (mode === S.mode) return;
   const context = ++S.context;
   disconnect();
+  stopWatching();
   S.mode = mode;
   store.set('mode', mode);
   const url = new URL(location.href);
@@ -982,6 +1138,7 @@ const initialRoomUser = savedRooms()[S.roomCode];
 if (initialRoomUser) {
   S.nickname = initialRoomUser.nickname || S.nickname;
   S.playerId = initialRoomUser.playerId || '';
+  S.token = initialRoomUser.token || '';
   S.raceId = initialRoomUser.raceIds?.[S.mode] || (S.mode === 'express' ? initialRoomUser.raceId || '' : '');
 } else if (S.roomCode !== store.get('roomCode')) {
   S.playerId = '';
@@ -995,7 +1152,7 @@ paintMode();
   const context = S.context;
   $('changeRoomBtn').classList.remove('hidden');
   try {
-    if (!S.raceId) {
+    if (!S.raceId || !S.token) {
       const j = await api('/api/rooms/join', { method:'POST', body:JSON.stringify({roomCode:S.roomCode, nickname:S.nickname, mode:S.mode}) });
       if (context !== S.context) return;
       useJoinedRace(j);

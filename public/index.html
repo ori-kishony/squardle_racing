@@ -52,6 +52,11 @@
   <!-- RACE -->
   <section id="raceView" class="hidden">
     <button id="backToResultsBtn" class="primary hidden">Back to results</button>
+    <div id="watchingControls" class="card hidden">
+      <label for="watchTarget">Watching</label>
+      <select id="watchTarget"></select>
+      <p id="watchStatus" class="hint" role="status" aria-live="polite"></p>
+    </div>
     <div id="liveRank" class="liverank" title="Live running order (no spoilers)"></div>
     <div id="progressWrap">
       <div class="progressNums">
@@ -92,6 +97,11 @@
   <section id="resultsView" class="card hidden">
     <h2 id="resultsHeading">Express results</h2>
     <button id="reviewPuzzleBtn">View puzzle</button>
+    <div id="watchPlayers" class="hidden">
+      <label for="watchPlayer">Watch a player still racing</label>
+      <div class="watchPicker"><select id="watchPlayer"></select><button id="watchBtn" class="primary">Watch</button></div>
+      <p class="hint">See their guesses and paths as they submit them.</p>
+    </div>
     <p id="winnerNote" class="king hidden"></p>
     <p id="perfectAccuracyNote" class="hint hidden" role="status">Suspiciously literate.</p>
     <p id="timeUpNote" class="hint hidden">Time’s up — this puzzle day has ended.</p>
@@ -140,6 +150,16 @@
   </section>
 
   <div id="defModal" class="hidden" role="dialog" aria-modal="true" aria-labelledby="defWord"><div id="defCard"><h4 id="defWord"></h4><p id="defText"></p><button id="defClose">Close</button></div></div>
+
+  <dialog id="giveUpDialog" aria-labelledby="giveUpHeading" aria-describedby="giveUpDescription">
+    <h2 id="giveUpHeading">Give up this race?</h2>
+    <p id="giveUpDescription">This ends your attempt. You can then see the results and watch players who are still racing.</p>
+    <p id="giveUpError" class="hidden" role="alert"></p>
+    <div class="row">
+      <button id="giveUpCancel" type="button" autofocus>Keep playing</button>
+      <button id="giveUpConfirm" type="button" class="danger">Give up</button>
+    </div>
+  </dialog>
 
   <p class="foot"><a href="#" id="adminLink">Admin: puzzle setup</a> · <span id="connDot" class="dot"></span> <span id="connText">connecting…</span></p>
 </main>

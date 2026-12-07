@@ -69,6 +69,15 @@ CREATE TABLE IF NOT EXISTS invalid_attempts (
   attempts INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (race_id, player_id, word)
 );
+CREATE TABLE IF NOT EXISTS guess_events (
+  id INTEGER PRIMARY KEY,
+  race_id TEXT NOT NULL,
+  player_id TEXT NOT NULL,
+  word TEXT NOT NULL,
+  path TEXT NOT NULL,
+  result TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS guess_events_player ON guess_events(race_id, player_id, id);
 CREATE TABLE IF NOT EXISTS king_history (
   room_code TEXT NOT NULL,
   player_id TEXT NOT NULL,

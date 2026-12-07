@@ -10,6 +10,7 @@ Play daily **Squaredle Express** and **regular Squaredle** with friends, on phon
 - Your clock starts on first joining the puzzle and includes time away. Reconnecting or switching modes never resets it.
 - Live rankings show names only. Full stats and word results unlock after finishing, giving up, or daily expiry.
 - Both modes support drag/swipe, progressive hints, definitions, and results review.
+- After finishing or giving up, choose **Watch** on the results screen to follow a player still racing. Their submitted guesses (including non-words, repeats and bonus words), exact swipe paths, progress and hints appear on a read-only board. Switch players or return to your results at any time; polling catches up if live updates disconnect.
 
 ## Run (free, no accounts)
 

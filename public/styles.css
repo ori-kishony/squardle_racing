@@ -125,6 +125,11 @@ button.danger { background:#f7e3e3; color:#a33; }
 #resultsView h3 + .hint { margin-top:-6px; }
 #defModal { position:fixed; inset:0; background:rgba(0,0,0,.5); display:flex; align-items:center; justify-content:center; z-index:20; padding:16px; }
 #defCard { background:var(--card); border-radius:14px; padding:16px; max-width:420px; width:100%; }
+#giveUpDialog { max-width:420px; width:calc(100% - 32px); border:1px solid var(--line); border-radius:14px; padding:20px; color:var(--ink); background:var(--card); }
+#giveUpDialog::backdrop { background:rgba(0,0,0,.5); }
+#giveUpDialog h2 { margin-top:0; }
+#giveUpError { color:var(--bad); }
+#giveUpConfirm:disabled { opacity:.6; }
 .row { display:flex; gap:8px; flex-wrap:wrap; }
 .share { background:#fff; border:1px dashed var(--acc); border-radius:10px; padding:10px; white-space:pre-wrap; }
 .foot { text-align:center; color:var(--muted); font-size:.8rem; }
@@ -136,3 +141,7 @@ button.danger { background:#f7e3e3; color:#a33; }
 .modeTabs { display:flex; gap:4px; }
 .modeTabs button[aria-pressed="true"] { background:var(--acc); color:white; }
 .cell.blank { visibility:hidden; pointer-events:none; }
+.watchPicker { display:flex; gap:8px; align-items:center; }
+.watchPicker select { flex:1; min-width:0; }
+.watchPicker button { flex:none; margin:0; }
+#watchStatus { margin-bottom:0; }

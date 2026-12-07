@@ -47,7 +47,7 @@ try {
   };
   await api('/api/admin/puzzles',{date:puzzleDateAt(),mode:'regular',grid:['A','B','C','D','H','G','F','E','I','J','K','L','P','O','N',''],required:['ABCD','ABCDE','ABCDEF','ABCDEFG','ABCDEFGHIJKL'],bonus:['DCBA']});
   const chrome = launch(process.env.CHROME_PATH || '/opt/google/chrome/chrome',[
-    '--headless=new','--no-sandbox','--disable-dev-shm-usage','--disable-gpu','--no-first-run','--no-default-browser-check',
+    '--headless=new','--disable-extensions','--no-sandbox','--disable-dev-shm-usage','--disable-gpu','--no-first-run','--no-default-browser-check',
     '--remote-debugging-port=0',`--user-data-dir=${join(dir,'chrome')}`,'about:blank',
   ]);
   const endpoint = await until(()=>chrome.logs.match(/DevTools listening on (ws:\/\/[^\s]+)/)?.[1], 'Chrome failed: '+chrome.logs);
@@ -138,6 +138,9 @@ try {
     assert.equal(await evaluate("document.getElementById('modeRegular').getAttribute('aria-pressed')"),'true');
     assert.equal(await evaluate("document.getElementById('foundCount').textContent"),'1');
     console.log(`${name}: checking results`);
+    const bob = await api('/api/rooms/join', {roomCode:room,nickname:'Bob',mode:'regular'});
+    const carol = await api('/api/rooms/join', {roomCode:room,nickname:'Carol',mode:'regular'});
+    assert.equal(await visible('watchPlayers'),false,'Racing players cannot watch');
     // Finish Regular, then check separate results/crown and mode-aware share URL.
     for(const word of ['ABCDE','ABCDEF','ABCDEFG','ABCDEFGHIJKL']) await api(`/api/races/${regRace}/words`,{playerId:regular.playerId,word});
     await waitVisible('resultsView');
@@ -158,6 +161,79 @@ try {
     await evaluate("document.getElementById('board').scrollIntoView({block:'center'})");
     const boardShot=await cdp('Page.captureScreenshot',{format:'png',captureBeyondViewport:true});
     writeFileSync(join(dir,`${name}-board.png`),Buffer.from(boardShot.data,'base64'));
+    await click('backToResultsBtn'); await waitVisible('resultsView');
+    console.log(`${name}: checking spectator view`);
+    await waitVisible('watchPlayers');
+    await evaluate(`document.getElementById('watchPlayer').value=${JSON.stringify(bob.playerId)}`);
+    await click('watchBtn'); await waitVisible('watchingControls');
+    await until(()=>evaluate("document.getElementById('foundCount').textContent==='0'"),'Did not load Bob’s board');
+    const submitBob = (word,path) => api(`/api/races/${regRace}/words`,{playerId:bob.playerId,word,path});
+    await submitBob('ABCD',[0,1,2,3]);
+    await until(()=>evaluate("document.getElementById('wordText').textContent==='ABCD' && document.getElementById('msg').textContent.includes('+5 points')"),'Accepted guess not mirrored');
+    await submitBob('ABGH',[0,1,5,4]);
+    await until(()=>evaluate("document.getElementById('wordText').textContent==='ABGH' && document.getElementById('msg').textContent==='Not in word list'"),'Rejected guess not mirrored');
+    assert.deepEqual(await evaluate("[...document.querySelectorAll('#board .sel')].map(c=>Number(c.dataset.i))"),[0,1,4,5]);
+    assert.equal(await evaluate("document.querySelectorAll('#dragSvg circle').length"),4);
+    assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'),true,'Spectator horizontal overflow');
+    await evaluate("document.getElementById('board').scrollIntoView({block:'center'})");
+    const spectatorShot=await cdp('Page.captureScreenshot',{format:'png',captureBeyondViewport:true});
+    writeFileSync(join(dir,`${name}-spectator.png`),Buffer.from(spectatorShot.data,'base64'));
+    // Spectator swipes cannot submit guesses or replace the observed path.
+    await evaluate("{const cell=document.querySelector('#board .cell');const r=cell.getBoundingClientRect();cell.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,clientX:r.x+r.width/2,clientY:r.y+r.height/2,pointerId:1}));document.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,pointerId:1}));}");
+    await evaluate("document.dispatchEvent(new PointerEvent('pointercancel',{bubbles:true,pointerId:2}))");
+    assert.equal(await evaluate("document.getElementById('wordText').textContent"),'ABGH');
+    assert.equal(await evaluate("document.querySelectorAll('#dragSvg circle').length"),4,'Scrolling cleared the observed path');
+    // Polling catches rejected attempts when the websocket is unavailable.
+    await evaluate(`window.originalWSSend=WebSocket.prototype.send;WebSocket.prototype.send=function(){this.close()};document.getElementById('watchTarget').value=${JSON.stringify(carol.playerId)};document.getElementById('watchTarget').dispatchEvent(new Event('change'));WebSocket.prototype.send=window.originalWSSend`);
+    await until(()=>evaluate("document.getElementById('wordText').textContent===''"),'Previous player’s word remained');
+    await api(`/api/races/${regRace}/words`,{playerId:carol.playerId,word:'DCBA',path:[3,2,1,0]});
+    await until(()=>evaluate("document.getElementById('wordText').textContent==='DCBA' && document.getElementById('msg').textContent.includes('Bonus word')"),'Polling did not mirror bonus');
+    await evaluate(`document.getElementById('watchTarget').value=${JSON.stringify(bob.playerId)};document.getElementById('watchTarget').dispatchEvent(new Event('change'))`);
+    await until(()=>evaluate("document.getElementById('wordText').textContent==='ABGH'"),'Switching back did not load latest attempt');
+    for(const word of ['ABCDE','ABCDEF','ABCDEFG','ABCDEFGHIJKL']) await submitBob(word);
+    await until(()=>evaluate("document.getElementById('watchStatus').textContent.includes('Bob finished!')"),'Target finish not shown');
+    await until(()=>evaluate("document.getElementById('wordText').textContent==='ABCDEFGHIJKL'"),'Final guess lost');
+    const myReplay = await (await fetch(`${base}/api/races/${regRace}/spectate?playerId=${bob.playerId}&targetId=${regular.playerId}&after=0`,{headers:{Authorization:`Bearer ${bob.token}`}})).json();
+    assert.deepEqual(myReplay.attempts[0].path,[0,1,2,3],'Real pointer gesture did not send its path');
+    assert.equal(await visible('raceView'),true);
+    await click('backToResultsBtn'); await waitVisible('resultsView');
+    await click('reviewPuzzleBtn'); await waitVisible('raceView');
+    assert.equal(await evaluate("document.getElementById('foundCount').textContent"),'5','Own progress not restored');
+    await click('backToResultsBtn'); await waitVisible('resultsView');
+    console.log(`${name}: spectator guesses, paths, switching, polling and finish passed`);
+    // Embedded browsers can suppress window.confirm. Giving up must use the
+    // in-page dialog, preserve progress on cancel, and allow retry on failure.
+    await click('changeRoomBtn'); await waitVisible('joinView');
+    const giveUpRoom = `QUIT${name.toUpperCase()}`;
+    await evaluate(`document.getElementById('roomCode').value=${JSON.stringify(giveUpRoom)};document.getElementById('nickname').value='Quit test';window.confirm=()=>{throw new Error('Native confirm must not be used')};`);
+    await click('joinBtn'); await waitVisible('raceView');
+    const quitter = JSON.parse(await evaluate("localStorage.getItem('roomUsers')"))[giveUpRoom];
+    const playingPeer = await api('/api/rooms/join',{roomCode:giveUpRoom,nickname:'Still racing',mode:'regular'});
+    await click('giveUpBtn');
+    assert.equal(await evaluate("document.getElementById('giveUpDialog').open"),true);
+    assert.equal(await evaluate('document.activeElement.id'),'giveUpCancel');
+    assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'),true,'Give-up dialog overflow');
+    await click('giveUpCancel');
+    assert.equal(await evaluate("document.getElementById('giveUpDialog').open"),false);
+    assert.equal((await api(`/api/races/${quitter.raceIds.regular}?playerId=${quitter.playerId}`)).myFinished,false);
+    await click('giveUpBtn');
+    await cdp('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+    await cdp('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+    assert.equal(await evaluate("document.getElementById('giveUpDialog').open"),false);
+    await click('giveUpBtn');
+    await evaluate("window.giveUpOriginalFetch=window.fetch;window.fetch=(...args)=>String(args[0]).endsWith('/giveup')?Promise.resolve(new Response(JSON.stringify({error:'Temporary failure'}),{status:503,headers:{'content-type':'application/json'}})):window.giveUpOriginalFetch(...args)");
+    await click('giveUpConfirm');
+    await until(()=>evaluate("document.getElementById('giveUpError').textContent.includes('Temporary failure')"),'Give-up failure was silent');
+    assert.equal(await evaluate("document.getElementById('giveUpDialog').open && !document.getElementById('giveUpConfirm').disabled"),true);
+    await evaluate("window.giveUpRequests=0;window.fetch=(...args)=>{if(String(args[0]).endsWith('/giveup'))window.giveUpRequests++;return window.giveUpOriginalFetch(...args)};document.getElementById('giveUpConfirm').click();document.getElementById('giveUpConfirm').click()");
+    await waitVisible('resultsView');
+    assert.equal(await evaluate('window.giveUpRequests'),1,'Duplicate give-up request');
+    assert.equal(await evaluate("document.getElementById('giveUpDialog').open"),false);
+    assert((await api(`/api/races/${quitter.raceIds.regular}?playerId=${quitter.playerId}`)).myFinished);
+    await waitVisible('watchPlayers');
+    assert.equal(await evaluate("document.getElementById('watchPlayer').value"),playingPeer.playerId);
+    await evaluate('window.fetch=window.giveUpOriginalFetch');
+    console.log(`${name}: give-up confirmation, cancel, Escape, retry and results passed`);
     await send('Target.disposeBrowserContext',{browserContextId});
     console.log(`${name}: default Express, immediate Regular, pointer drag, resume, stats/crown, stale-response isolation and legacy storage passed`);
   }
