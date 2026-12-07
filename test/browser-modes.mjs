@@ -79,6 +79,10 @@ try {
     const visible=id=>evaluate(`!!document.getElementById(${JSON.stringify(id)}) && !document.getElementById(${JSON.stringify(id)}).classList.contains('hidden')`);
     const waitVisible=id=>until(()=>visible(id),`${name}: ${id} not visible`);
     await cdp('Runtime.enable'); await cdp('Page.enable');
+    await cdp('Page.addScriptToEvaluateOnNewDocument',{source:`window.rankSockets=[];
+      window.WebSocket=class extends WebSocket {
+        constructor(...args) { super(...args); window.rankSockets.push(this); }
+      };`});
     await cdp('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile});
     await cdp('Emulation.setTouchEmulationEnabled',{enabled:mobile});
     await cdp('Page.navigate',{url:base});
@@ -95,6 +99,26 @@ try {
     await click('modeRegular');
     await waitVisible('raceView');
     console.log(`${name}: joined Regular`);
+    // A dropped live connection must not freeze the leaderboard until reload.
+    await until(()=>evaluate("window.rankSockets.at(-1)?.readyState === WebSocket.OPEN"),'Live socket did not open');
+    await evaluate(`window.rankOriginalWebSocket=window.WebSocket;window.rankReconnects=0;
+      window.WebSocket=class extends window.rankOriginalWebSocket {
+        constructor(...args) {
+          super(...args); window.rankReconnects++;
+          this.addEventListener('message',event=>event.stopImmediatePropagation());
+          this.addEventListener('open',()=>this.close());
+        }
+      }; window.rankSockets.at(-1).close();`);
+    const dora = await api('/api/rooms/join',{roomCode:room,nickname:'Dora',mode:'regular'});
+    await until(()=>evaluate("document.querySelectorAll('#liveRank .chip').length === 2"),'Polling did not add late joiner to live rank');
+    await api(`/api/races/${dora.raceId}/words`,{playerId:dora.playerId,word:'ABCDE'});
+    await until(()=>evaluate("document.querySelector('#liveRank .chip')?.textContent.includes('DO')"),'Polling did not refresh rank order');
+    await until(()=>evaluate('window.rankReconnects > 0'),'Dropped live socket was not retried');
+    await evaluate('window.WebSocket=window.rankOriginalWebSocket');
+    await until(()=>evaluate("window.rankSockets.at(-1)?.readyState === WebSocket.OPEN && document.getElementById('connDot').classList.contains('on')"),'Live socket did not reconnect');
+    await api('/api/rooms/join',{roomCode:room,nickname:'Erin',mode:'regular'});
+    await until(()=>evaluate("document.querySelectorAll('#liveRank .chip').length === 3"),'Reconnected rank missed a late joiner');
+    console.log(`${name}: late joiners, offline rank order, polling and socket reconnection passed`);
     assert.equal(await visible('countdownOverlay'),false);
     assert.equal(await evaluate("document.querySelectorAll('#board .cell').length"),16);
     assert.equal(await evaluate("document.querySelectorAll('#board .cell.blank').length"),1);
@@ -118,10 +142,47 @@ try {
     const regular=JSON.parse(await evaluate("localStorage.getItem('roomUsers')"))[room];
     const regRace=regular.raceIds.regular;
     const started=(await api(`/api/races/${regRace}?playerId=${regular.playerId}`)).myStartedAt;
+    const elapsed = async () => (await api(`/api/races/${regRace}?playerId=${regular.playerId}`)).myElapsedMs;
+    await until(async()=>await elapsed() > 0,'Visible Regular screen did not start timing');
+    const beforePlaying = await elapsed();
+    await pause(180);
+    assert(await elapsed() >= beforePlaying + 130,'Visible play time did not advance');
+    // Switching to another browser tab exercises real visibilitychange events.
+    const {targetId:otherTab}=await send('Target.createTarget',{url:'about:blank',browserContextId});
+    await send('Target.activateTarget',{targetId:otherTab});
+    await until(()=>evaluate('document.hidden'),'Other tab did not hide the game');
+    await pause(150); // Let the closing beacon reach the local server.
+    const hiddenTime = await elapsed();
+    await pause(220);
+    assert.equal(await elapsed(),hiddenTime,'Hidden tab counted time');
+    await send('Target.activateTarget',{targetId});
+    await send('Target.closeTarget',{targetId:otherTab});
+    await until(()=>evaluate('!document.hidden'),'Returning did not show the game');
+    await pause(180);
+    assert(await elapsed() >= hiddenTime + 130,'Returning lost or failed to resume play time');
     await click('modeExpress'); await waitVisible('lobbyView');
+    await pause(150);
+    const expressTime = await elapsed();
+    await pause(220);
+    assert.equal(await elapsed(),expressTime,'Express screen counted Regular time');
     await click('modeRegular'); await waitVisible('raceView');
     assert.equal(await evaluate("document.getElementById('foundCount').textContent"),'1');
     assert.equal((await api(`/api/races/${regRace}?playerId=${regular.playerId}`)).myStartedAt,started);
+    await click('changeRoomBtn'); await waitVisible('joinView');
+    await pause(150);
+    const roomFormTime = await elapsed();
+    await pause(220);
+    assert.equal(await elapsed(),roomFormTime,'Room form counted Regular time');
+    await click('joinBtn'); await waitVisible('raceView');
+    // Navigating away sends pagehide, and reloading preserves accumulated time.
+    await cdp('Page.navigate',{url:'about:blank'});
+    await pause(150);
+    const closedTime = await elapsed();
+    await pause(220);
+    assert.equal(await elapsed(),closedTime,'Closed puzzle page counted time');
+    await cdp('Page.navigate',{url:base}); await waitVisible('raceView');
+    await pause(180);
+    assert(await elapsed() >= closedTime + 130,'Reload reset or failed to resume play time');
     console.log(`${name}: switching/resuming passed`);
     // Race a slow Regular join response against newer Express/Regular choices.
     await evaluate(`window.originalFetch=window.fetch;window.fetch=async (...args)=>{if(args[0]==='/api/rooms/join' && JSON.parse(args[1]?.body||'{}').mode==='regular') await new Promise(r=>setTimeout(r,350)); return window.originalFetch(...args)}; document.getElementById('modeExpress').click();`);

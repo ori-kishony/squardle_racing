@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { db, acronymFor } from "./db.js";
+import { closePlaySessions, playTimeAt, updatePlaySession } from './play-clock.js';
 import { cachedDefinition } from "./definitions.js";
 import { validateWord, gridHintCounts, hintThresholds, accuracyFor } from "./words.js";
 import {
@@ -68,6 +69,14 @@ const lastFindAt = (raceId, playerId) =>
     .prepare("SELECT MAX(found_at) AS t FROM finds WHERE race_id = ? AND player_id = ?")
     .get(raceId, playerId).t ?? 0;
 
+function elapsedAt(race, player, time) {
+  if (!player || player.startedAt == null) return 0;
+  const stop = time ?? (player.finishedAt || player.stoppedAt || Math.min(now(), puzzleEndsAt(race.puzzle_date)));
+  return race.mode === 'regular'
+    ? playTimeAt(db, race.id, player.id, Math.min(stop, player.finishedAt || player.stoppedAt || Infinity, puzzleEndsAt(race.puzzle_date)))
+    : Math.max(0, stop - player.startedAt);
+}
+
 function rankOrder(race) {
   const players = racePlayers(race.id);
   const stats = players.map((p) => {
@@ -82,11 +91,19 @@ function rankOrder(race) {
   });
   const finished = stats
     .filter((p) => p.finishedAt)
-    .sort((a, b) => (a.finishedAt - a.startedAt) - (b.finishedAt - b.startedAt) || a.finishedAt - b.finishedAt);
+    .sort((a, b) => elapsedAt(race, a) - elapsedAt(race, b) || a.finishedAt - b.finishedAt);
   const unfinished = stats
     .filter((p) => !p.finishedAt)
     .sort((a, b) => b.count - a.count || a.lastAt - b.lastAt);
   return [...finished, ...unfinished];
+}
+
+// Shared by polling and sockets: live rankings never reveal word counts.
+function liveRank(race) {
+  return rankOrder(race).map(p => ({
+    playerId: p.id, acronym: p.acronym, nickname: p.nickname,
+    finished: !!p.finishedAt, gaveUp: p.gaveUp === 1,
+  }));
 }
 
 /** State machine. Returns true if status changed. */
@@ -94,6 +111,7 @@ function tickRace(race) {
   const t = now();
   const endsAt = puzzleEndsAt(race.puzzle_date);
   if (t >= endsAt) {
+    closePlaySessions(db, race.id, endsAt);
     db.prepare("UPDATE race_players SET stopped_at = ? WHERE race_id = ? AND finished_at IS NULL AND stopped_at IS NULL")
       .run(endsAt, race.id);
     if (race.status !== 'done') {
@@ -317,6 +335,7 @@ function raceView(raceId, playerId) {
   }
   return {
     race: { id: race.id, roomCode: race.room_code, date: race.puzzle_date, mode: race.mode, currentDate: currentPuzzleDate(race.mode), status: race.status, startsAt: race.starts_at, endsAt: puzzleEndsAt(race.puzzle_date), expired: now() >= puzzleEndsAt(race.puzzle_date), serverNow: now() },
+    order: liveRank(race),
     players: players.map((p) => ({
       playerId: p.id, nickname: p.nickname, acronym: p.acronym, gender: p.gender,
       ready: p.ready === 1, finished: !!p.finishedAt, gaveUp: p.gaveUp === 1,
@@ -335,6 +354,7 @@ function raceView(raceId, playerId) {
     hints,
     faded,
     myStartedAt: me?.startedAt ?? null,
+    myElapsedMs: elapsedAt(race, me),
     myFinished: meFinished,
     myReady: me?.ready === 1,
   };
@@ -344,6 +364,23 @@ app.get("/api/races/:id", (req, res) => {
   const v = raceView(req.params.id, String(req.query.playerId || ""));
   if (!v) return res.status(404).json({ error: "race not found" });
   res.json(v);
+});
+
+app.post('/api/races/:id/presence', (req, res) => {
+  const race = getRace(req.params.id);
+  if (!race) return res.status(404).json({ error: 'race not found' });
+  const { playerId, token, sessionId, active } = req.body || {};
+  if (typeof sessionId !== 'string' || !/^[a-zA-Z0-9-]{1,80}$/.test(sessionId) || typeof active !== 'boolean')
+    return res.status(400).json({ error: 'invalid play session' });
+  const player = db.prepare(`SELECT p.token FROM players p JOIN race_players rp ON rp.player_id = p.id
+    WHERE rp.race_id = ? AND p.id = ?`).get(race.id, playerId);
+  if (!player || !token || player.token !== token) return res.status(403).json({ error: 'invalid player token' });
+  tickRace(race);
+  const me = racePlayers(race.id).find(p => p.id === playerId);
+  let accepted = true;
+  if (race.mode === 'regular' && now() < puzzleEndsAt(race.puzzle_date) && !me.finishedAt && !me.gaveUp)
+    accepted = updatePlaySession(db, { raceId: race.id, playerId, sessionId, active });
+  res.json({ ok: true, sessionClosed: !accepted });
 });
 
 // Watching reveals another player's words, so require a completed participant
@@ -472,6 +509,7 @@ app.post("/api/races/:id/words", (req, res) => {
   const doneCount = mine.filter((w) => reqSet.has(w)).length;
   let finished = false;
   if (doneCount >= reqSet.size) {
+    closePlaySessions(db, race.id, t, playerId);
     db.prepare("UPDATE race_players SET finished_at = ? WHERE race_id = ? AND player_id = ?").run(t, race.id, playerId);
     finished = true;
     const winner = rankOrder(race).find(p => p.finishedAt);
@@ -491,6 +529,7 @@ app.post("/api/races/:id/giveup", (req, res) => {
   const race = getRace(req.params.id);
   if (!race) return res.status(404).json({ error: "race not found" });
   const { playerId } = req.body || {};
+  if (typeof playerId === 'string') closePlaySessions(db, race.id, now(), playerId);
   db.prepare("UPDATE race_players SET gave_up = 1, stopped_at = COALESCE(stopped_at, ?) WHERE race_id = ? AND player_id = ?").run(now(), race.id, playerId);
   tickAndBroadcast(race.id);
   res.json(raceView(race.id, playerId));
@@ -531,7 +570,6 @@ app.get("/api/races/:id/results", (req, res) => {
   const winsByPlayer = new Map(db.prepare(
     "SELECT k.player_id AS playerId, COUNT(*) AS wins FROM king_history k JOIN races r ON r.id = k.race_id WHERE k.room_code = ? AND r.mode = ? GROUP BY k.player_id"
   ).all(race.room_code, race.mode).map((row) => [row.playerId, row.wins]));
-  const startMs = race.starts_at;
   // Both difficulty metrics use elapsed time across every racer.
   // Players who have not found a word yet contribute their elapsed race time.
   const players = racePlayers(race.id);
@@ -539,12 +577,11 @@ app.get("/api/races/:id/results", (req, res) => {
   const snapshotMs = now();
   const wordStats = puzzle.required.map((word) => {
     const rows = db.prepare("SELECT player_id AS pid, found_at AS t FROM finds WHERE race_id = ? AND word = ? ORDER BY found_at").all(race.id, word);
-    const foundTimes = new Map(rows.map((r) => [r.pid, Math.max(0, r.t - (playersById.get(r.pid)?.startedAt ?? startMs))]));
+    const foundTimes = new Map(rows.map((r) => [r.pid, elapsedAt(race, playersById.get(r.pid), r.t)]));
     const playerCount = players.length || 1;
     const elapsedTimes = players.map((p) => {
       if (foundTimes.has(p.id)) return foundTimes.get(p.id);
-      const stopAt = p.finishedAt || p.stoppedAt || Math.min(snapshotMs, puzzleEndsAt(race.puzzle_date));
-      return p.startedAt == null ? 0 : Math.max(0, stopAt - p.startedAt);
+      return elapsedAt(race, p, p.finishedAt || p.stoppedAt || Math.min(snapshotMs, puzzleEndsAt(race.puzzle_date)));
     }).sort((a, b) => a - b);
     const totalMs = elapsedTimes.reduce((sum, time) => sum + time, 0);
     const middle = Math.floor(elapsedTimes.length / 2);
@@ -571,7 +608,7 @@ app.get("/api/races/:id/results", (req, res) => {
     GROUP BY word ORDER BY attempts DESC, word ASC LIMIT 3
   `).all(race.id).map(row => ({ ...row, totalPlayers: players.length }));
   // Lead-change timeline from find events.
-  const events = db.prepare("SELECT player_id AS pid, found_at AS t FROM finds WHERE race_id = ? AND is_bonus = 0 ORDER BY found_at").all(race.id).map(e => ({ ...e, t: e.t - (playersById.get(e.pid)?.startedAt ?? startMs) })).sort((a, b) => a.t - b.t);
+  const events = db.prepare("SELECT player_id AS pid, found_at AS t FROM finds WHERE race_id = ? AND is_bonus = 0 ORDER BY found_at").all(race.id).map(e => ({ ...e, t: elapsedAt(race, playersById.get(e.pid), e.t) })).sort((a, b) => a.t - b.t);
   const counts = new Map();
   const timeline = [];
   let leader = null;
@@ -590,7 +627,7 @@ app.get("/api/races/:id/results", (req, res) => {
       rank: i + 1, playerId: p.id, nickname: p.nickname, acronym: p.acronym, gender: p.gender,
       count: p.count, bonus: p.bonus, accuracy: p.accuracy,
       requiredTotal: puzzle.required.length,
-      finishedMs: p.finishedAt ? p.finishedAt - p.startedAt : null, gaveUp: p.gaveUp === 1, timedOut: !p.finishedAt && !p.gaveUp && !!p.stoppedAt,
+      finishedMs: p.finishedAt ? elapsedAt(race, p) : null, gaveUp: p.gaveUp === 1, timedOut: !p.finishedAt && !p.gaveUp && !!p.stoppedAt,
       wins: winsByPlayer.get(p.id) || 0,
     })),
     hardest: wordStats.slice(0, Math.min(5, wordStats.length)),
@@ -687,7 +724,7 @@ const socketsByRace = new Map();
 function snapshot(raceId) {
   const race = getRace(raceId);
   if (!race) return null;
-  const order = rankOrder(race).map((p) => ({ playerId: p.id, acronym: p.acronym, nickname: p.nickname }));
+  const order = liveRank(race);
   return JSON.stringify({ type: "race", raceId: race.id, mode: race.mode, status: race.status, startsAt: race.starts_at, serverNow: now(), order });
 }
 function broadcast(raceId) {
@@ -701,6 +738,8 @@ function broadcast(raceId) {
 }
 
 async function boot() {
+  // After a restart, no old browser session is known to still be visible.
+  db.exec('UPDATE play_sessions SET closed_at = seen_at WHERE closed_at IS NULL');
   // Resolve today's REAL puzzle before anyone can join, so the first race
   // of the day is never pinned to a stale fallback date.
   if (!process.env.NO_FETCH) {

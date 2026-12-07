@@ -63,6 +63,15 @@ test('legacy database migrates atomically without losing IDs, progress or crowns
     db.prepare('INSERT INTO races(id,room_code,puzzle_date,mode,created_at) VALUES(?,?,?,?,?)').run('regular','OLD','2026-11-10','regular',300);
     assert.throws(() => db.prepare('INSERT INTO races(id,room_code,puzzle_date,mode,created_at) VALUES(?,?,?,?,?)').run('duplicate','OLD','2026-11-10','regular',300), /UNIQUE/);
     assert.throws(() => db.prepare('INSERT INTO races(id,room_code,puzzle_date,mode,created_at) VALUES(?,?,?,?,?)').run('missing','OLD','2026-11-09','regular',300), /FOREIGN KEY/);
+    // Upgrade an existing mode-aware database exactly once, keeping old results.
+    db.prepare('INSERT INTO race_players(race_id,player_id,started_at,finished_at) VALUES(?,?,?,?)').run('regular','player',300,700);
+    db.exec('DROP TABLE play_sessions');
+    db.close(); db = null;
+    upgrade(); upgrade();
+    db = new DatabaseSync(dbPath);
+    const legacyTimes = db.prepare('SELECT race_id, opened_at, closed_at FROM play_sessions').all();
+    assert.equal(legacyTimes.length,1);
+    assert.deepEqual({...legacyTimes[0]}, {race_id:'regular',opened_at:300,closed_at:700});
   } finally { db?.close(); rmSync(dir,{recursive:true,force:true}); }
 });
 
@@ -105,6 +114,21 @@ test('Regular opens solo, resumes clocks, gates stats, separates modes and trans
     assert.equal((await view(exp)).grid,null);
     await joinPlayer('Anna','regular');
     assert.equal((await view(a)).myStartedAt,v.myStartedAt);
+    assert.equal((await view(a)).myElapsedMs,0);
+    const presence = (sessionId,active,token=a.token) => request(`/api/races/${a.raceId}/presence`,
+      {playerId:a.playerId,token,sessionId,active}, token === a.token ? 200 : 403);
+    await presence('bad-token',true,'wrong');
+    await presence('first-visible-screen',true);
+    await pause(80);
+    await presence('first-visible-screen',false);
+    const pausedMs = (await view(a)).myElapsedMs;
+    assert(pausedMs >= 60);
+    await pause(80);
+    assert.equal((await view(a)).myElapsedMs,pausedMs);
+    await presence('returned-to-screen',true);
+    await pause(80);
+    await presence('returned-to-screen',false);
+    assert((await view(a)).myElapsedMs >= pausedMs + 60);
     for (const action of ['ready','start']) await request(`/api/races/${a.raceId}/${action}`,{playerId:a.playerId,ready:true},409);
     await request(`/api/races/${a.raceId}/results?playerId=${a.playerId}`,null,403);
     const submit = (p,word) => request(`/api/races/${p.raceId}/words`,{playerId:p.playerId,word});
@@ -113,6 +137,9 @@ test('Regular opens solo, resumes clocks, gates stats, separates modes and trans
     db = new DatabaseSync(dbPath);
     db.exec('PRAGMA busy_timeout = 5000');
     db.prepare('UPDATE race_players SET started_at = ? WHERE race_id = ? AND player_id = ?').run(Date.now()-60000,a.raceId,a.playerId);
+    db.prepare('DELETE FROM play_sessions WHERE race_id = ? AND player_id = ?').run(a.raceId,a.playerId);
+    const sessionEnd = Date.now();
+    db.prepare('INSERT INTO play_sessions VALUES(?,?,?,?,?,?)').run('anna-visible-time',a.raceId,a.playerId,sessionEnd-60000,sessionEnd,sessionEnd);
     for (const word of required) assert((await submit(a,word)).ok);
     assert.equal((await view(a)).race.status,'done');
     assert.equal((await request('/api/rooms/MODES/king?mode=regular')).king.playerId,a.playerId);
@@ -122,12 +149,20 @@ test('Regular opens solo, resumes clocks, gates stats, separates modes and trans
     await request(`/api/races/${b.raceId}/results?playerId=${b.playerId}`,null,403);
     const rank = await request(`/api/races/${b.raceId}/rank?playerId=${b.playerId}`);
     assert(rank.order.every(p => !('count' in p) && !('accuracy' in p)));
+    const polledRank = (await view(b)).order;
+    assert.deepEqual(polledRank, rank.order, 'Polling includes all players in current rank order');
+    assert.deepEqual(polledRank.map(p => p.playerId), [a.playerId, b.playerId]);
+    assert.equal(polledRank[0].finished, true);
+    assert(polledRank.every(p => !('count' in p) && !('bonus' in p) && !('accuracy' in p)));
     assert.equal((await submit(b,'DCBA')).isBonus,true);
     for (const word of required) assert((await submit(b,word)).ok);
     const results = await request(`/api/races/${b.raceId}/results?playerId=${b.playerId}`);
     assert.equal(results.standings[0].playerId,b.playerId);
     assert.equal(results.standings[0].wins,1);
     assert.equal(results.standings.find(p=>p.playerId===a.playerId).wins,0);
+    assert.equal(results.standings.find(p=>p.playerId===a.playerId).finishedMs,60000);
+    assert.equal(results.standings.find(p=>p.playerId===b.playerId).finishedMs,0);
+    assert(results.wordStats.every(word => word.avgMs === 30000 && word.medianMs === 30000));
     assert.equal((await request('/api/rooms/MODES/king?mode=regular')).king.playerId,b.playerId);
     assert.equal((await request('/api/rooms/MODES/king?mode=regular')).totalWins,1);
     assert.equal((await request('/api/rooms/MODES/king')).king,null);

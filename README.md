@@ -7,7 +7,8 @@ Play daily **Squaredle Express** and **regular Squaredle** with friends, on phon
 - Tabs share your room and nickname, remember your selection, and resume separate progress.
 - Each mode has its own daily standings, crown, cumulative wins, and Yesterday history.
 - The fastest completion of all required words earns the crown; a faster later finisher can take it.
-- Your clock starts on first joining the puzzle and includes time away. Reconnecting or switching modes never resets it.
+- Regular counts only time with the puzzle screen visible. Hiding the tab, closing the page, changing rooms or switching modes pauses it; returning resumes the accumulated time. Completion rankings and word times use this play time. Express keeps its continuous race clock.
+- Existing Regular times are preserved at upgrade because past screen visibility was not recorded. New play sessions use visibility events and four-second heartbeats, with a 15-second expiry if a browser disappears without a closing notification.
 - Live rankings show names only. Full stats and word results unlock after finishing, giving up, or daily expiry.
 - Both modes support drag/swipe, progressive hints, definitions, and results review.
 - After finishing or giving up, choose **Watch** on the results screen to follow a player still racing. Their submitted guesses (including non-words, repeats and bonus words), exact swipe paths, progress and hints appear on a read-only board. Switch players or return to your results at any time; polling catches up if live updates disconnect.

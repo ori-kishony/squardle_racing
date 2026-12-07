@@ -154,3 +154,27 @@ if (!db.prepare('PRAGMA table_info(puzzles)').all().some(c => c.name === 'mode')
     db.exec('PRAGMA foreign_keys = ON');
   }
 }
+
+if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'play_sessions'").get()) {
+  // Past visibility cannot be reconstructed. Preserve accumulated legacy time
+  // once, then measure only visible sessions from this upgrade onward.
+  const upgradedAt = Date.now();
+  db.exec(`BEGIN IMMEDIATE;
+    CREATE TABLE play_sessions (
+      session_id TEXT NOT NULL,
+      race_id TEXT NOT NULL,
+      player_id TEXT NOT NULL,
+      opened_at INTEGER NOT NULL,
+      seen_at INTEGER NOT NULL,
+      closed_at INTEGER,
+      PRIMARY KEY(session_id, opened_at)
+    );
+    CREATE INDEX play_sessions_player ON play_sessions(race_id, player_id, opened_at);
+  `);
+  db.prepare(`INSERT INTO play_sessions
+    SELECT 'legacy-' || rp.race_id || '-' || rp.player_id, rp.race_id, rp.player_id,
+      rp.started_at, MIN(COALESCE(rp.finished_at, rp.stopped_at, ?), ?), MIN(COALESCE(rp.finished_at, rp.stopped_at, ?), ?)
+    FROM race_players rp JOIN races r ON r.id = rp.race_id
+    WHERE r.mode = 'regular' AND rp.started_at IS NOT NULL`).run(upgradedAt, upgradedAt, upgradedAt, upgradedAt);
+  db.exec('COMMIT');
+}

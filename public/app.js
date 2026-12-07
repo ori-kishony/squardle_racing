@@ -44,6 +44,7 @@ const S = {
   previewWord: "",
   timer: null,
   ws: null,
+  wsRetry: null,
   serverSkew: 0,
   wordSort: "az",
   wordTab: "today",
@@ -60,6 +61,8 @@ const S = {
   hardestMetric: "avgMs",
   resultWordStats: [],
 };
+let playSession = null;
+let pageIsOpen = true;
 $("roomCode").value = S.roomCode;
 if (S.nickname) $("nickname").value = S.nickname;
 
@@ -78,7 +81,45 @@ function show(id) {
   for (const v of ["joinView", "lobbyView", "raceView", "resultsView", "adminView"])
     $(v).classList.add("hidden");
   if (id) $(id).classList.remove("hidden");
+  refreshPlaySession();
 }
+
+function stopPlaySession() {
+  const session = playSession;
+  playSession = null;
+  if (!session) return;
+  const body = JSON.stringify({ ...session, active: false });
+  const url = `/api/races/${session.raceId}/presence`;
+  // A beacon survives tab closure and mobile app/background transitions.
+  if (!navigator.sendBeacon?.(url, new Blob([body], { type: 'application/json' })))
+    fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body, keepalive: true }).catch(() => {});
+}
+
+function refreshPlaySession(heartbeat = false) {
+  const visible = pageIsOpen && document.visibilityState === 'visible' && S.mode === 'regular' &&
+    S.raceId && S.token && !S.editingRoom && !S.loadingToday && !S.resultsUnlocked &&
+    !$('raceView').classList.contains('hidden');
+  if (!visible) { stopPlaySession(); return; }
+  if (!playSession) {
+    playSession = {
+      raceId: S.raceId, playerId: S.playerId, token: S.token,
+      sessionId: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    };
+  } else if (!heartbeat) return;
+  const session = playSession;
+  api(`/api/races/${session.raceId}/presence`, {
+    method: 'POST', body: JSON.stringify({ ...session, active: true }),
+  }).then(result => {
+    // A restarted server closes old sessions at their last heartbeat.
+    if (result.sessionClosed && playSession === session) {
+      playSession = null;
+      refreshPlaySession();
+    }
+  }).catch(() => {});
+}
+document.addEventListener('visibilitychange', () => refreshPlaySession());
+window.addEventListener('pagehide', () => { pageIsOpen = false; stopPlaySession(); });
+window.addEventListener('pageshow', () => { pageIsOpen = true; refreshPlaySession(); });
 
 function royalTitle(gender) {
   return gender === 'female' ? 'Queen' : gender === 'male' ? 'King' : 'Monarch';
@@ -248,6 +289,7 @@ function render(v) {
   // Live refreshes should not dismiss the room form while the user edits it.
   if (S.editingRoom) return;
   S.date = v.race.date;
+  if (v.order) paintRank(v.order);
   const profile = v.players.find(p => p.playerId === S.playerId);
   paintWatchChoices(v);
   if (profile) { S.gender = profile.gender || ''; $('gender').value = S.gender; }
@@ -1007,7 +1049,10 @@ function ordinal(n) {
 
 // ---------- realtime: WS + polling fallback ----------
 function disconnect() {
+  stopPlaySession();
   closeGiveUpDialog();
+  clearTimeout(S.wsRetry);
+  S.wsRetry = null;
   const ws = S.ws;
   S.ws = null;
   try { ws?.close(); } catch {}
@@ -1018,11 +1063,29 @@ function connect() {
   disconnect();
   const context = S.context;
   const raceId = S.raceId;
+  openSocket(context, raceId);
+  let pollTicks = 0;
+  S.timer = setInterval(() => {
+    // Includes rankings even when the live socket silently stops delivering.
+    if (++pollTicks % 4 === 0) refreshPlaySession(true);
+    if (S.spectating || pollTicks % 4 === 0) sync().catch(() => {});
+  }, 1000);
+}
+
+function openSocket(context, raceId) {
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  const ws = new WebSocket(`${proto}://${location.host}/ws?raceId=${encodeURIComponent(S.raceId)}`);
+  const ws = new WebSocket(`${proto}://${location.host}/ws?raceId=${encodeURIComponent(raceId)}`);
   S.ws = ws;
   ws.onopen = () => { if (S.ws !== ws) return; $("connDot").classList.add("on"); $("connText").textContent = "live"; subscribeToPlayer(); };
-  ws.onclose = () => { if (S.ws !== ws) return; $("connDot").classList.remove("on"); $("connText").textContent = "reconnecting…"; };
+  ws.onclose = () => {
+    if (S.ws !== ws) return;
+    $("connDot").classList.remove("on"); $("connText").textContent = "reconnecting…";
+    S.wsRetry = setTimeout(() => {
+      S.wsRetry = null;
+      if (S.ws === ws && context === S.context && raceId === S.raceId && !S.editingRoom)
+        openSocket(context, raceId);
+    }, 1000);
+  };
   ws.onmessage = (ev) => {
     if (S.ws !== ws || context !== S.context || raceId !== S.raceId || S.loadingToday || S.editingRoom) return;
     try {
@@ -1035,12 +1098,6 @@ function connect() {
       sync().catch(() => {}); // refresh lobby/ready list, grid reveal, finish
     } catch {}
   };
-  clearInterval(S.timer);
-  let pollTicks = 0;
-  S.timer = setInterval(() => {
-    // Full refresh fallback (covers dropped sockets and lobby changes).
-    if (S.spectating || ++pollTicks % 4 === 0) sync().catch(() => {});
-  }, 1000);
 }
 
 // ---------- admin ----------
@@ -1086,7 +1143,7 @@ function paintMode() {
   $('joinHeading').textContent = `Join today’s ${modeLabel()} ${S.mode === 'regular' ? 'puzzle' : 'race'}`;
   $('joinBtn').textContent = S.mode === 'regular' ? 'Open puzzle' : 'Join race';
   $('joinInstructions').textContent = S.mode === 'regular'
-    ? 'Same room code = same group. Open the puzzle and play immediately. The fastest completion earns the daily crown.'
+    ? 'Same room code = same group. Play immediately; only time with the puzzle open counts. The fastest completion earns the daily crown.'
     : 'Same room code = same group. Everyone must press Ready — then we count down and reveal together.';
   $('sourceInstructions').textContent = `Puzzle source: official ${gameLabel()} (auto-fetched daily).`;
   $('resultsHeading').textContent = `${modeLabel()} results`;
