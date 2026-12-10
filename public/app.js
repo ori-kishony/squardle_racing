@@ -142,6 +142,7 @@ async function refreshKing() {
 
 // ---------- join / lobby ----------
 function useJoinedRace(j) {
+  $('lobbyError').textContent = '';
   if (S.raceId !== j.raceId) {
     closeGiveUpDialog();
     stopWatching();
@@ -221,6 +222,29 @@ $("startBtn").onclick = async () => {
   await sync();
 };
 
+const removingPlayers = new Set();
+$('playerList').onclick = async (event) => {
+  const button = event.target.closest('button[data-remove-player]');
+  if (!button) return;
+  const targetId = button.dataset.removePlayer;
+  if (removingPlayers.has(targetId)) return;
+  const context = S.context;
+  removingPlayers.add(targetId);
+  button.disabled = true;
+  $('lobbyError').textContent = '';
+  try {
+    await api(`/api/races/${S.raceId}/remove`, {
+      method: 'POST', body: JSON.stringify({ playerId: S.playerId, token: S.token, targetId }),
+    });
+    if (context === S.context) await sync();
+  } catch (err) {
+    if (context === S.context) $('lobbyError').textContent = err.message;
+  } finally {
+    removingPlayers.delete(targetId);
+    button.disabled = false;
+  }
+};
+
 let syncInFlight;
 function sync() {
   if (!S.raceId) return Promise.resolve(null);
@@ -259,6 +283,19 @@ async function syncRace() {
     }
   }
   if (context !== S.context || v.race.id !== S.raceId || S.editingRoom) return null;
+  if (!v.players.some(p => p.playerId === S.playerId)) {
+    S.context++;
+    disconnect();
+    $('connDot').classList.remove('on');
+    $('connText').textContent = 'offline';
+    S.editingRoom = true;
+    $('roomCode').value = S.roomCode;
+    $('nickname').value = S.nickname;
+    show('joinView');
+    $('dailyPuzzleNote').textContent = 'You were removed from the lobby. You can join again when you’re ready to play.';
+    $('dailyPuzzleNote').classList.remove('hidden');
+    return null;
+  }
   S.serverSkew = v.race.serverNow - Date.now();
   render(v);
   if (S.spectating) {
@@ -297,7 +334,7 @@ function render(v) {
   if (v.race.status === "lobby" || v.race.status === "countdown") {
     show("lobbyView");
     $("playerList").innerHTML = v.players
-      .map((p) => `<li><span>${escapeHtml(p.nickname)} <b>${p.acronym}</b></span><span class="${p.ready ? "ready" : ""}">${p.ready ? "✓ ready" : "…"}</span></li>`)
+      .map((p) => `<li><span class="playerName">${escapeHtml(p.nickname)} <b>${escapeHtml(p.acronym)}</b></span><span class="playerActions"><span class="${p.ready ? "ready" : ""}">${p.ready ? "✓ ready" : "Not ready"}</span>${v.race.status === 'lobby' && !p.ready && p.playerId !== S.playerId ? `<button class="danger removePlayer" data-remove-player="${escapeHtml(p.playerId)}" aria-label="Remove ${escapeHtml(p.nickname)} from lobby" ${removingPlayers.has(p.playerId) ? 'disabled' : ''}>Remove</button>` : ''}</span></li>`)
       .join("");
     const me = v.players.find((p) => p.playerId === S.playerId);
     $("readyBtn").textContent = me && me.ready ? "Not ready" : "I'm Ready";

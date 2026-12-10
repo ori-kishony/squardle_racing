@@ -427,6 +427,29 @@ function recordGuess(race, playerId, word, submittedPath, result) {
   }
 }
 
+app.post('/api/races/:id/remove', (req, res) => {
+  let race = getRace(req.params.id);
+  if (!race) return res.status(404).json({ error: 'race not found' });
+  tickRace(race);
+  race = getRace(race.id);
+  if (race.mode !== 'express' || race.status !== 'lobby')
+    return res.status(409).json({ error: 'Players can only be removed from an Express lobby.' });
+  const { playerId, token, targetId } = req.body || {};
+  if (typeof playerId !== 'string' || typeof token !== 'string' || typeof targetId !== 'string')
+    return res.status(400).json({ error: 'playerId, token and targetId required' });
+  const member = db.prepare(`SELECT p.token FROM players p JOIN race_players rp ON rp.player_id = p.id
+    WHERE rp.race_id = ? AND p.id = ?`).get(race.id, playerId);
+  if (!member || !token || member.token !== token)
+    return res.status(403).json({ error: 'invalid player token' });
+  if (targetId === playerId) return res.status(409).json({ error: 'Choose another player to remove.' });
+  const target = db.prepare('SELECT ready FROM race_players WHERE race_id = ? AND player_id = ?').get(race.id, targetId);
+  if (!target) return res.status(404).json({ error: 'player not in race' });
+  if (target.ready) return res.status(409).json({ error: 'Only players who are not ready can be removed.' });
+  db.prepare('DELETE FROM race_players WHERE race_id = ? AND player_id = ?').run(race.id, targetId);
+  tickAndBroadcast(race.id);
+  res.json({ ok: true });
+});
+
 app.post("/api/races/:id/ready", (req, res) => {
   let race = getRace(req.params.id);
   if (!race) return res.status(404).json({ error: "race not found" });

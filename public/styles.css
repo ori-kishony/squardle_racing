@@ -31,7 +31,12 @@ button.danger { background:#f7e3e3; color:#a33; }
 .hint { color:var(--muted); font-size:.85rem; }
 .king { margin-top:8px; font-size:1rem; background:#fff8e1; border:1px solid var(--acc); border-radius:10px; padding:8px; }
 #playerList { list-style:none; padding:0; }
-#playerList li { padding:8px; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; }
+#playerList li { padding:8px; border-bottom:1px solid var(--line); display:flex; align-items:center; justify-content:space-between; gap:10px; }
+.playerName { min-width:0; overflow-wrap:anywhere; }
+.playerActions { display:flex; align-items:center; justify-content:flex-end; gap:8px; flex-wrap:wrap; flex-shrink:0; font-size:.9rem; }
+.removePlayer { margin:0; padding:8px 10px; min-height:44px; cursor:pointer; }
+.removePlayer:disabled { opacity:.5; cursor:wait; }
+#lobbyError { color:var(--bad); }
 .ready { color:var(--good); font-weight:700; }
 #countdownOverlay { position:fixed; inset:0; background:rgba(0,0,0,.85); display:flex; flex-direction:column; align-items:center; justify-content:center; z-index:10; color:#fff; }
 #countdownNum { font-size:5rem; font-weight:800; color:var(--acc); }
